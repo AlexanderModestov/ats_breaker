@@ -1,9 +1,11 @@
 output/
 .pytest_cache/
 .playwright-mcp/
+supabase/.temp/
 .understand-anything/
 frontend/node_modules/
 frontend/.next/
+frontend/*.tsbuildinfo
 frontend/.env
 frontend/.env.local
 frontend/.env.production.local
