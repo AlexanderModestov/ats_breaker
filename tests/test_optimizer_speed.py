@@ -126,3 +126,37 @@ def test_identical_html_is_cached_and_does_not_use_the_budget(job, source):
     _, returns, renders = _run_optimizer(job, source, ["<p>same</p>"] * 5)
     assert renders == 1
     assert all("error" not in r for r in returns)
+
+
+async def test_retried_run_gets_a_fresh_length_check_budget(job, source):
+    from unittest.mock import AsyncMock
+
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    from hr_breaker.agents import optimizer_v2
+    from hr_breaker.models import IterationContext
+
+    renderer = MagicMock()
+    renderer.render.return_value = SimpleNamespace(page_count=1, pdf_bytes=b"%PDF")
+    calls = 0
+
+    def model_fn(messages, info: AgentInfo):
+        nonlocal calls
+        calls += 1
+        if calls == 4:  # first run dies after spending its 3 checks
+            raise ModelHTTPError(status_code=503, model_name="m", body=None)
+        if calls <= 5:
+            return ModelResponse(parts=[ToolCallPart("check_content_length", {"html": f"<p>{calls}</p>"})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "html": "<p>x</p>", "changes": ["c"], "audit": AUDIT,
+        })])
+
+    with (
+        patch.object(optimizer_v2, "get_renderer", return_value=renderer),
+        patch.object(optimizer_v2, "build_model", return_value=FunctionModel(model_fn)),
+        patch("hr_breaker.utils.retry.asyncio.sleep", new=AsyncMock()),
+    ):
+        context = IterationContext(iteration=0, original_resume=source.content)
+        await optimizer_v2.optimize_resume_v2(source, job, context)
+
+    assert renderer.render.call_count == 4  # 3 before the failure, 1 in the retried run

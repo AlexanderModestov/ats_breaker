@@ -298,8 +298,10 @@ Return JSON with:
 Output ONLY valid JSON.
 """
 
-    agent = get_optimizer_v2_agent(job, source)
-    result = await with_model_retry(lambda: agent.run(prompt), label="optimize_resume_v2")
+    # Build the agent per attempt: its length-check budget must not carry over to a retry.
+    result = await with_model_retry(
+        lambda: get_optimizer_v2_agent(job, source).run(prompt), label="optimize_resume_v2"
+    )
     return OptimizedResume(
         html=result.output.html,
         iteration=context.iteration,
