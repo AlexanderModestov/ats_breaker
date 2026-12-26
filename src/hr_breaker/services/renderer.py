@@ -2,7 +2,9 @@
 
 import os
 import sys
+import threading
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
@@ -11,6 +13,12 @@ from hr_breaker.models.resume_data import ResumeData, RenderResult
 
 # Template directory
 TEMPLATE_DIR = Path(__file__).parent.parent.parent.parent / "templates"
+
+# WeasyPrint's FontConfiguration and underlying C font libraries are not
+# documented thread-safe. HTMLRenderer is a shared singleton (see
+# get_renderer()) accessed concurrently from pydantic-ai tool-call worker
+# threads, so all WeasyPrint rendering work must be serialized.
+_render_lock = threading.Lock()
 
 
 def _setup_macos_library_path():
@@ -123,16 +131,20 @@ class HTMLRenderer(BaseRenderer):
         # Wrap LLM's body content with our template
         html_content = self._wrapper_html.replace("{{BODY}}", html_body)
 
-        # Render with WeasyPrint
+        # Parsing needs no font state, so keep it out of the critical section.
         html = HTML(string=html_content, base_url=str(TEMPLATE_DIR))
-        try:
-            doc = html.render(font_config=self.font_config)
-            pdf_bytes = doc.write_pdf()
-        except MemoryError:
-            raise RenderError(
-                "MemoryError during PDF rendering — likely caused by a problematic font. "
-                "Inline font-family styles have been stripped; this may indicate a system font issue."
-            )
+
+        # Only the font_config-consuming steps must be serialized.
+        with _render_lock:
+            try:
+                doc = html.render(font_config=self.font_config)
+                pdf_bytes = doc.write_pdf()
+            except MemoryError:
+                raise RenderError(
+                    "MemoryError during PDF rendering — likely caused by a problematic font. "
+                    "Inline font-family styles have been stripped; this may indicate a system font issue."
+                )
+
         page_count = len(doc.pages)
 
         warnings = []
@@ -154,12 +166,15 @@ class HTMLRenderer(BaseRenderer):
 
         html = HTML(string=html_content, base_url=str(TEMPLATE_DIR))
         css_path = TEMPLATE_DIR / "resume.css"
-        stylesheets = []
-        if css_path.exists():
-            stylesheets.append(CSS(filename=str(css_path), font_config=self.font_config))
 
-        doc = html.render(stylesheets=stylesheets, font_config=self.font_config)
-        pdf_bytes = doc.write_pdf()
+        with _render_lock:
+            stylesheets = []
+            if css_path.exists():
+                stylesheets.append(CSS(filename=str(css_path), font_config=self.font_config))
+
+            doc = html.render(stylesheets=stylesheets, font_config=self.font_config)
+            pdf_bytes = doc.write_pdf()
+
         page_count = len(doc.pages)
 
         warnings = []
@@ -173,6 +188,7 @@ class HTMLRenderer(BaseRenderer):
         )
 
 
+@lru_cache(maxsize=1)
 def get_renderer() -> HTMLRenderer:
-    """Get the HTML renderer."""
+    """Return the process-wide HTML renderer (built once)."""
     return HTMLRenderer()

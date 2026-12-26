@@ -1,9 +1,14 @@
 """Independent resume quality auditor — 8-dimension scoring and optimizer guidance."""
 
+import re
+from functools import lru_cache
+
 from hr_breaker.config import get_model_settings, get_settings
+from hr_breaker.llm import build_model
 from hr_breaker.models.audit import AuditScore
 from hr_breaker.models.job_posting import JobPosting
 from hr_breaker.utils.html_text import extract_text_from_html
+from hr_breaker.utils.retry import with_model_retry
 from pydantic_ai import Agent
 
 AUDIT_PROMPT = r"""
@@ -46,6 +51,18 @@ overall: Strong / Needs Work / Weak — holistic fit of this resume for this job
 top_fixes: the 3 highest-impact remaining improvements, priority-ordered.
 """
 
+_HTML_TAG_RE = re.compile(
+    r"</?(?:html|head|body|div|span|p|br|hr|h[1-6]|ul|ol|li|table|thead|tbody|tr|td|th|"
+    r"a|b|i|u|em|strong|section|article|header|footer|nav|main|figure|img|style|script|"
+    r"blockquote|pre|code|small|sup|sub|label)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_html(text: str) -> bool:
+    return bool(_HTML_TAG_RE.search(text))
+
+
 _STRONG_VALUES = {"ATS-Ready", "Aligned", "Strong"}
 
 _DIM_LABELS = {
@@ -60,10 +77,11 @@ _DIM_LABELS = {
 }
 
 
+@lru_cache
 def get_auditor_agent(model: str | None = None) -> Agent:
     settings = get_settings()
     return Agent(
-        f"google-vertex:{model or settings.optimization_model}",
+        build_model(model or settings.optimization_model, env_var="OPTIMIZATION_MODEL"),
         output_type=AuditScore,
         system_prompt=AUDIT_PROMPT,
         model_settings=get_model_settings(),
@@ -74,7 +92,11 @@ async def audit_resume(
     text_or_html: str, job: JobPosting, model: str | None = None
 ) -> AuditScore:
     """Score a resume against a job posting on the 8-dimension rubric."""
-    resume_text = extract_text_from_html(text_or_html) if "<" in text_or_html else text_or_html
+    resume_text = (
+        extract_text_from_html(text_or_html)
+        if _looks_like_html(text_or_html)
+        else text_or_html
+    )
     prompt = f"""## Job Posting
 Title: {job.title}
 Company: {job.company}
@@ -86,7 +108,9 @@ Description: {job.description}
 {resume_text}
 
 Rate this finished resume across all 8 dimensions for this job."""
-    result = await get_auditor_agent(model=model).run(prompt)
+    result = await with_model_retry(
+        lambda: get_auditor_agent(model=model).run(prompt), label="audit_resume"
+    )
     return result.output
 
 

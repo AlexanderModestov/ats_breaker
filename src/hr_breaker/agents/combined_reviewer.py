@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from functools import lru_cache
 
@@ -6,8 +7,10 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent
 
 from hr_breaker.config import get_model_settings, get_settings
+from hr_breaker.llm import build_model
 from hr_breaker.models import JobPosting, OptimizedResume
 from hr_breaker.services.renderer import get_renderer, RenderError
+from hr_breaker.utils.retry import with_model_retry
 
 
 class CombinedReviewResult(BaseModel):
@@ -139,7 +142,7 @@ Return ALL fields:
 def get_combined_reviewer_agent() -> Agent:
     settings = get_settings()
     agent = Agent(
-        f"google-vertex:{settings.optimization_model}",
+        build_model(settings.optimization_model, env_var="OPTIMIZATION_MODEL"),
         output_type=CombinedReviewResult,
         system_prompt=SYSTEM_PROMPT,
         model_settings=get_model_settings(),
@@ -186,9 +189,9 @@ async def combined_review(
     content = optimized.html if optimized.html is not None else optimized.data
     try:
         if isinstance(content, str):
-            render_result = renderer.render(content)
+            render_result = await asyncio.to_thread(renderer.render, content)
         else:
-            render_result = renderer.render_data(content)
+            render_result = await asyncio.to_thread(renderer.render_data, content)
         pdf_bytes = render_result.pdf_bytes
         render_warnings = render_result.warnings
         page_count = render_result.page_count
@@ -207,7 +210,7 @@ async def combined_review(
 
     # Convert to image
     try:
-        image_bytes, page_count = pdf_to_image(pdf_bytes)
+        image_bytes, page_count = await asyncio.to_thread(pdf_to_image, pdf_bytes)
     except Exception as e:
         return CombinedReviewResult(
             looks_professional=False,
@@ -253,11 +256,14 @@ Perform BOTH visual quality check AND ATS screening. Return all fields.
 """
 
     agent = get_combined_reviewer_agent()
-    result = await agent.run(
-        [
-            prompt,
-            BinaryContent(data=image_bytes, media_type="image/png"),
-        ]
+    result = await with_model_retry(
+        lambda: agent.run(
+            [
+                prompt,
+                BinaryContent(data=image_bytes, media_type="image/png"),
+            ]
+        ),
+        label="combined_review",
     )
 
     return result.output, pdf_bytes, page_count, render_warnings

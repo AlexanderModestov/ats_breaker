@@ -1,5 +1,7 @@
 """Resume editor API routes."""
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -136,10 +138,10 @@ async def download_edited_pdf(
     """Render edited resume HTML to PDF and return it."""
     _get_completed_run(run_id, user_id, supabase)
 
-    from hr_breaker.services.renderer import HTMLRenderer
+    from hr_breaker.services.renderer import get_renderer
 
-    renderer = HTMLRenderer()
-    result = renderer.render(req.html)
+    renderer = get_renderer()
+    result = await asyncio.to_thread(renderer.render, req.html)
     return Response(
         content=result.pdf_bytes,
         media_type="application/pdf",

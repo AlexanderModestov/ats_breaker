@@ -1,5 +1,7 @@
 """Content length checker - runs first to fail fast on oversized content."""
 
+import asyncio
+
 import fitz
 
 from hr_breaker.config import get_settings, logger
@@ -16,11 +18,10 @@ def check_page2_overflow(pdf_bytes: bytes) -> str | None:
     Returns error message if overflow detected, None otherwise.
     """
     settings = get_settings()
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    if len(doc) < 2:
-        return None
-
-    page2_text = doc[1].get_text().strip()
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        if len(doc) < 2:
+            return None
+        page2_text = doc[1].get_text().strip()
     if len(page2_text) > 0 and len(page2_text) < settings.resume_page2_overflow_chars:
         logger.debug(
             f"check_page2_overflow: page 2 len {len(page2_text)} - overflow from page 1"
@@ -53,20 +54,23 @@ class ContentLengthChecker(BaseFilter):
                 suggestions=[],
             )
 
-        try:
-            renderer = get_renderer()
-            render_result = renderer.render(optimized.html)
-            page_count = render_result.page_count
-            pdf_bytes = render_result.pdf_bytes
-        except RenderError as e:
-            return FilterResult(
-                filter_name=self.name,
-                passed=False,
-                score=0.0,
-                threshold=self.threshold,
-                issues=[f"Rendering failed: {str(e)}"],
-                suggestions=["Fix HTML content to allow rendering"],
-            )
+        pdf_bytes = optimized.pdf_bytes
+        if pdf_bytes is None:
+            try:
+                render = await asyncio.to_thread(get_renderer().render, optimized.html)
+                pdf_bytes = render.pdf_bytes
+            except RenderError as e:
+                return FilterResult(
+                    filter_name=self.name,
+                    passed=False,
+                    score=0.0,
+                    threshold=self.threshold,
+                    issues=[f"Rendering failed: {str(e)}"],
+                    suggestions=["Fix HTML content to allow rendering"],
+                )
+
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            page_count = len(doc)
 
         if page_count > 2:
             return FilterResult(

@@ -6,7 +6,9 @@ from pydantic_ai import Agent
 
 from hr_breaker.agents.url_company_extractor import extract_company_from_url
 from hr_breaker.config import get_model_settings, get_settings, logger
+from hr_breaker.llm import build_model
 from hr_breaker.models import JobPosting, JobHints
+from hr_breaker.utils.retry import with_model_retry
 
 COMPANY_NOT_SPECIFIED = "Not Specified"
 
@@ -32,7 +34,7 @@ Rules:
 def get_job_parser_agent() -> Agent:
     settings = get_settings()
     return Agent(
-        f"google-vertex:{settings.optimization_model}",
+        build_model(settings.optimization_model, env_var="OPTIMIZATION_MODEL"),
         output_type=JobPosting,
         system_prompt=SYSTEM_PROMPT,
         model_settings=get_model_settings(),
@@ -74,6 +76,14 @@ def _strip_corp_suffix(s: str) -> str:
     return s
 
 
+def _word_in(needle: str, haystack: str) -> bool:
+    """True if `needle` appears in `haystack` bounded by non-word chars.
+    Both are already normalized+lowercased before this is called. Relies on
+    Python re's Unicode-aware `\\w` so Cyrillic (and other non-ASCII) word
+    boundaries are respected, not just ASCII alphanumerics."""
+    return re.search(rf"(?<!\w){re.escape(needle)}(?!\w)", haystack) is not None
+
+
 def _is_grounded(value: str, text: str, *, is_company: bool = False) -> bool:
     """Check if extracted value actually appears in the source text.
 
@@ -93,9 +103,9 @@ def _is_grounded(value: str, text: str, *, is_company: bool = False) -> bool:
 
     if not norm_value:
         return True
-    if norm_value in norm_text:
+    if _word_in(norm_value, norm_text):
         return True
-    return all(w in norm_text for w in norm_value.split())
+    return all(_word_in(w, norm_text) for w in norm_value.split())
 
 
 def _company_matches(llm_value: str, url_value: str) -> bool:
@@ -129,7 +139,9 @@ async def parse_job_posting(
     Returns the JobPosting plus field names recommended for manual review.
     """
     agent = get_job_parser_agent()
-    result = await agent.run(f"Parse this job posting:\n\n{text}")
+    result = await with_model_retry(
+        lambda: agent.run(f"Parse this job posting:\n\n{text}"), label="parse_job_posting"
+    )
     job = result.output
 
     hints = hints or JobHints()

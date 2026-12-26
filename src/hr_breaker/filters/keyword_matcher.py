@@ -7,6 +7,7 @@ from hr_breaker.config import get_settings
 from hr_breaker.filters.base import BaseFilter
 from hr_breaker.filters.registry import FilterRegistry
 from hr_breaker.models import FilterResult, JobPosting, OptimizedResume, ResumeSource
+from hr_breaker.utils import extract_text_from_html
 
 
 @dataclass
@@ -66,7 +67,12 @@ def check_keywords(
 
     matched, missing = [], []
     for keyword in significant_keywords:
-        pattern = rf"\b{re.escape(keyword)}\b"
+        esc = re.escape(keyword)
+        # Use lookarounds instead of \b so symbol-bounded keywords (c++, c#, .net)
+        # match. A keyword is a hit when not flanked by a word character. \w is
+        # Unicode-aware for str patterns, so this also respects Cyrillic word
+        # boundaries while still matching symbol-bounded keywords.
+        pattern = rf"(?<!\w){esc}(?!\w)"
         if re.search(pattern, resume_lower):
             matched.append(keyword)
         else:
@@ -92,7 +98,7 @@ class KeywordMatcher(BaseFilter):
     """Keyword matching filter using TF-IDF weighted scoring."""
 
     name = "KeywordMatcher"
-    priority = 4
+    priority = 2
 
     @property
     def threshold(self) -> float:
@@ -104,17 +110,20 @@ class KeywordMatcher(BaseFilter):
         job: JobPosting,
         source: ResumeSource,
     ) -> FilterResult:
-        if optimized.pdf_text is None:
+        resume_text = optimized.pdf_text
+        if resume_text is None and optimized.html is not None:
+            resume_text = extract_text_from_html(optimized.html)
+        if not resume_text:
             return FilterResult(
                 filter_name=self.name,
                 passed=False,
                 score=0.0,
                 threshold=self.threshold,
-                issues=["No PDF text available"],
+                issues=["No resume content available"],
                 suggestions=["Ensure PDF compilation succeeds"],
             )
 
-        result = check_keywords(optimized.pdf_text, job, self.threshold)
+        result = check_keywords(resume_text, job, self.threshold)
 
         issues = []
         suggestions = []

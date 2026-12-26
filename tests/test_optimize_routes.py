@@ -12,6 +12,7 @@ from hr_breaker.api.deps import (
 )
 from hr_breaker.api.main import app
 from hr_breaker.api.routes.optimize import _run_optimization
+from hr_breaker.api.schemas import OptimizeRequest
 from hr_breaker.models.audit import AuditScore
 from hr_breaker.models.resume import OptimizedResume
 from hr_breaker.services import ScrapedJob
@@ -208,7 +209,6 @@ async def test_run_optimization_persists_audit():
             new=AsyncMock(return_value=(optimized, mock_validation, None)),
         ),
         patch("hr_breaker.api.routes.optimize.capture"),
-        patch("hr_breaker.api.routes.optimize.consume_request", return_value=None),
         patch(
             "hr_breaker.api.routes.optimize.scrape_job_posting",
             return_value=ScrapedJob(text="job text", hints=None),
@@ -232,3 +232,96 @@ async def test_run_optimization_persists_audit():
     )
     payload = complete_call[0][1]
     assert payload["audit"] == _AUDIT.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_scrape_job_posting_runs_off_main_thread():
+    """scrape_job_posting is synchronous and can block for minutes (Cloudflare,
+    Playwright, retry backoffs). _run_optimization must run it via
+    asyncio.to_thread so it doesn't freeze the event loop."""
+    import threading
+
+    main_thread = threading.main_thread()
+    seen: dict[str, threading.Thread] = {}
+
+    def fake_scrape(url: str) -> ScrapedJob:
+        seen["thread"] = threading.current_thread()
+        return ScrapedJob(text="Some job description text", hints=None)
+
+    with (
+        patch("hr_breaker.api.routes.optimize.scrape_job_posting", new=fake_scrape),
+        patch(
+            "hr_breaker.api.routes.optimize.parse_job_posting",
+            new=AsyncMock(side_effect=RuntimeError("stop after scrape")),
+        ),
+    ):
+        await _run_optimization(
+            run_id=RUN_ID,
+            user_id=USER,
+            cv_content="cv",
+            job_input="https://example.com/job",
+            max_iterations=1,
+            parallel=False,
+            supabase=MagicMock(),
+        )
+
+    assert "thread" in seen, "scrape_job_posting was never called"
+    assert seen["thread"] is not main_thread
+
+
+def test_optimize_request_default_max_iterations_is_3():
+    req = OptimizeRequest(cv_id="x", job_input="some job")
+    assert req.max_iterations == 3
+
+
+def test_supabase_service_is_singleton():
+    assert get_supabase_service() is get_supabase_service()
+
+
+# ---------------------------------------------------------------------------
+# POST /api/optimize: metered quota consume
+# ---------------------------------------------------------------------------
+
+
+class TestOptimizeQuota:
+    @pytest.fixture(autouse=True)
+    def _no_admins(self):
+        with patch("hr_breaker.services.access_control.get_settings") as s:
+            s.return_value.unlimited_users = []
+            yield
+
+    def test_free_at_limit_returns_402(self, client, fake_supabase):
+        fake_supabase.get_profile.return_value = {
+            "id": USER, "subscription_tier": "free", "subscription_status": "none",
+            "current_period_end": None, "period_request_count": 3,
+        }
+        r = client.post("/api/optimize", json={"cv_id": "c1", "job_input": "..."})
+        assert r.status_code == 402
+        assert r.json()["detail"]["reason"] == "quota_exhausted"
+        fake_supabase.consume_optimization_quota.assert_not_called()
+
+    def test_consume_called_then_run_starts(self, client, fake_supabase):
+        fake_supabase.get_profile.return_value = {
+            "id": USER, "subscription_tier": "job_hunter",
+            "subscription_status": "active",
+            "current_period_end": "2099-01-01T00:00:00+00:00",
+            "period_request_count": 5,
+        }
+        fake_supabase.consume_optimization_quota.return_value = True
+        fake_supabase.get_cv.return_value = {"id": "c1", "content_text": "cv"}
+        fake_supabase.create_optimization_run.return_value = {"id": "r1"}
+        r = client.post("/api/optimize", json={"cv_id": "c1", "job_input": "..."})
+        assert r.status_code == 200
+        fake_supabase.consume_optimization_quota.assert_called_once_with(USER, 20)
+        fake_supabase.create_optimization_run.assert_called_once()
+
+    def test_lost_race_returns_402(self, client, fake_supabase):
+        fake_supabase.get_profile.return_value = {
+            "id": USER, "subscription_tier": "free", "subscription_status": "none",
+            "current_period_end": None, "period_request_count": 2,
+        }
+        fake_supabase.consume_optimization_quota.return_value = False  # raced to limit
+        fake_supabase.get_cv.return_value = {"id": "c1", "content_text": "cv"}
+        r = client.post("/api/optimize", json={"cv_id": "c1", "job_input": "..."})
+        assert r.status_code == 402
+        fake_supabase.create_optimization_run.assert_not_called()

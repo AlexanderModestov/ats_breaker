@@ -15,8 +15,8 @@ from hr_breaker.api.deps import (
     get_run_or_404,
     require_feature,
 )
-from hr_breaker.services.access_control import check_quota, consume_request
-from hr_breaker.services.tiers import Feature
+from hr_breaker.services.access_control import check_optimization_quota, _is_unlimited
+from hr_breaker.services.tiers import Feature, optimization_limit
 from hr_breaker.api.schemas import (
     JobPatchRequest,
     OptimizationListResponse,
@@ -61,6 +61,11 @@ def _run_to_status(run: dict, job_parsed: dict | None) -> OptimizationStatus:
     )
 
 
+async def _update_run(supabase: SupabaseService, run_id: str, **fields: Any) -> None:
+    """Persist a partial run update on a worker thread (the Supabase client is sync)."""
+    await asyncio.to_thread(supabase.update_optimization_run, run_id, fields)
+
+
 async def _run_optimization(
     run_id: str,
     user_id: str,
@@ -80,10 +85,11 @@ async def _run_optimization(
 
     try:
         # Step 1: Parse job posting
-        supabase.update_optimization_run(run_id, {
-            "status": "parse_job",
-            "current_step": "Fetching and parsing job posting...",
-        })
+        await _update_run(
+            supabase, run_id,
+            status="parse_job",
+            current_step="Fetching and parsing job posting...",
+        )
 
         # Check if job_input is a URL or text
         job_url = _extract_job_url(job_input)
@@ -92,24 +98,26 @@ async def _run_optimization(
         if job_url:
             try:
                 scrape_start = time.perf_counter()
-                scraped = scrape_job_posting(job_url)
+                scraped = await asyncio.to_thread(scrape_job_posting, job_url)
                 job_text = scraped.text
                 job_hints = scraped.hints
                 timing["scrape_job"] = time.perf_counter() - scrape_start
                 print(f"⏱️  Scrape job: {timing['scrape_job']:.2f}s")
             except CloudflareBlockedError:
-                supabase.update_optimization_run(run_id, {
-                    "status": "failed",
-                    "current_step": None,
-                    "error": "Failed to fetch job posting: protected by Cloudflare. Please paste the job text instead.",
-                })
+                await _update_run(
+                    supabase, run_id,
+                    status="failed",
+                    current_step=None,
+                    error="Failed to fetch job posting: protected by Cloudflare. Please paste the job text instead.",
+                )
                 return
             except Exception as e:
-                supabase.update_optimization_run(run_id, {
-                    "status": "failed",
-                    "current_step": None,
-                    "error": f"Failed to fetch job posting: {e}",
-                })
+                await _update_run(
+                    supabase, run_id,
+                    status="failed",
+                    current_step=None,
+                    error=f"Failed to fetch job posting: {e}",
+                )
                 return
 
         # Parse job posting
@@ -129,11 +137,12 @@ async def _run_optimization(
             "needs_review": needs_review,
         }
 
-        supabase.update_optimization_run(run_id, {
-            "status": "generate",
-            "current_step": f"Optimizing resume for {job.title} at {job.company}...",
-            "job_parsed": job_parsed,
-        })
+        await _update_run(
+            supabase, run_id,
+            status="generate",
+            current_step=f"Optimizing resume for {job.title} at {job.company}...",
+            job_parsed=job_parsed,
+        )
 
         # Step 2: Extract name from CV and create ResumeSource
         name_start = time.perf_counter()
@@ -146,10 +155,7 @@ async def _run_optimization(
             first_name=first_name,
             last_name=last_name,
         )
-        supabase.update_optimization_run(run_id, {
-            "first_name": first_name,
-            "last_name": last_name,
-        })
+        await _update_run(supabase, run_id, first_name=first_name, last_name=last_name)
 
         capture(user_id, "optimization_started", {
             "job_title": job.title,
@@ -162,7 +168,7 @@ async def _run_optimization(
         # Track feedback from each iteration
         all_feedback: list[dict[str, Any]] = []
 
-        def on_iteration(iteration: int, optimized: Any, validation: Any) -> None:
+        async def on_iteration(iteration: int, optimized: Any, validation: Any) -> None:
             """Callback for each optimization iteration."""
             iteration_feedback = {
                 "iteration": iteration + 1,
@@ -181,13 +187,13 @@ async def _run_optimization(
             }
             all_feedback.append(iteration_feedback)
 
-            status = "validate" if iteration == 0 else "refine"
-            supabase.update_optimization_run(run_id, {
-                "status": status,
-                "current_step": f"Iteration {iteration + 1}: {'Passed' if validation.passed else 'Refining'}...",
-                "iterations": iteration + 1,
-                "feedback": all_feedback,
-            })
+            await _update_run(
+                supabase, run_id,
+                status="validate" if iteration == 0 else "refine",
+                current_step=f"Iteration {iteration + 1}: {'Passed' if validation.passed else 'Refining'}...",
+                iterations=iteration + 1,
+                feedback=all_feedback,
+            )
 
         # Step 3-5: Run optimization loop
         loop_start = time.perf_counter()
@@ -223,29 +229,33 @@ async def _run_optimization(
 
         if optimized and optimized.pdf_bytes:
             try:
-                result_pdf_path = supabase.upload_result_pdf(run_id, user_id, optimized.pdf_bytes)
+                result_pdf_path = await asyncio.to_thread(
+                    supabase.upload_result_pdf, run_id, user_id, optimized.pdf_bytes
+                )
             except SupabaseError as e:
                 logger.error(f"Failed to upload result PDF: {e}")
 
         logger.info(f"[{run_id}] Saving results to database...")
-        supabase.update_optimization_run(run_id, {
-            "status": "complete",
-            "current_step": None,
-            "result_html": result_html,
-            "result_pdf_path": result_pdf_path,
-            "feedback": all_feedback,
-            "timing": timing,
-            "audit": optimized.audit.model_dump() if optimized and optimized.audit else None,
-        })
+        await _update_run(
+            supabase, run_id,
+            status="complete",
+            current_step=None,
+            result_html=result_html,
+            result_pdf_path=result_pdf_path,
+            feedback=all_feedback,
+            timing=timing,
+            audit=optimized.audit.model_dump() if optimized and optimized.audit else None,
+        )
         logger.info(f"[{run_id}] Optimization complete! Timing: {timing}")
 
     except Exception as e:
         logger.exception(f"Optimization failed: {e}")
-        supabase.update_optimization_run(run_id, {
-            "status": "failed",
-            "current_step": None,
-            "error": str(e),
-        })
+        await _update_run(
+            supabase, run_id,
+            status="failed",
+            current_step=None,
+            error=str(e),
+        )
 
 
 @router.get("", response_model=OptimizationListResponse)
@@ -254,7 +264,7 @@ async def list_optimization_runs(
     supabase: SupabaseServiceDep,
 ) -> OptimizationListResponse:
     """List all optimization runs for the current user."""
-    runs = supabase.list_optimization_runs(user_id)
+    runs = await asyncio.to_thread(supabase.list_optimization_runs, user_id)
 
     summaries = []
     for run in runs:
@@ -285,14 +295,14 @@ async def start_optimization(
     """Start a new optimization run."""
     user_id, user_email = user
 
-    profile = get_profile_or_404(supabase, user_id)
+    profile = await asyncio.to_thread(get_profile_or_404, supabase, user_id)
 
-    quota = check_quota(user_email or "", profile)
+    quota = check_optimization_quota(user_email or "", profile)
     if not quota.allowed:
         raise HTTPException(status_code=402, detail=quota.to_dict())
 
     # Verify CV exists and belongs to user
-    cv = supabase.get_cv(request.cv_id, user_id)
+    cv = await asyncio.to_thread(supabase.get_cv, request.cv_id, user_id)
     if not cv:
         raise HTTPException(status_code=404, detail="CV not found")
 
@@ -300,17 +310,24 @@ async def start_optimization(
     if not cv_content:
         raise HTTPException(status_code=400, detail="CV has no extracted text content")
 
+    # Atomically consume quota before creating the run (admins bypass).
+    if not _is_unlimited(user_email or ""):
+        ok = await asyncio.to_thread(
+            supabase.consume_optimization_quota, user_id, optimization_limit(profile)
+        )
+        if not ok:
+            raise HTTPException(
+                status_code=402,
+                detail={"allowed": False, "remaining": 0, "reason": "quota_exhausted"},
+            )
+
     # Create optimization run
-    run = supabase.create_optimization_run(
+    run = await asyncio.to_thread(
+        supabase.create_optimization_run,
         user_id=user_id,
         cv_id=request.cv_id,
         job_input=request.job_input,
     )
-
-    # Consume a Free-tier request (no-op for paid/admin users)
-    consume_updates = consume_request(user_email or "", profile)
-    if consume_updates:
-        supabase.update_profile(user_id, consume_updates)
 
     # Start background task
     background_tasks.add_task(
@@ -334,7 +351,7 @@ async def get_optimization_status(
     supabase: SupabaseServiceDep,
 ) -> OptimizationStatus:
     """Get the status of an optimization run."""
-    run = get_run_or_404(supabase, run_id, user_id)
+    run = await asyncio.to_thread(get_run_or_404, supabase, run_id, user_id)
     return _run_to_status(run, run.get("job_parsed"))
 
 
@@ -345,7 +362,7 @@ async def get_optimization_pdf(
     supabase: SupabaseServiceDep,
 ) -> Response:
     """Download the result PDF for an optimization run."""
-    run = get_run_or_404(supabase, run_id, user_id)
+    run = await asyncio.to_thread(get_run_or_404, supabase, run_id, user_id)
 
     if run["status"] != "complete":
         raise HTTPException(status_code=400, detail="Optimization not complete")
@@ -354,7 +371,7 @@ async def get_optimization_pdf(
     if not pdf_path:
         raise HTTPException(status_code=404, detail="No PDF available")
 
-    pdf_bytes = supabase.download_result_pdf(pdf_path)
+    pdf_bytes = await asyncio.to_thread(supabase.download_result_pdf, pdf_path)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -371,18 +388,18 @@ async def delete_optimization(
     supabase: SupabaseServiceDep,
 ) -> dict[str, bool]:
     """Delete an optimization run."""
-    run = get_run_or_404(supabase, run_id, user_id)
+    run = await asyncio.to_thread(get_run_or_404, supabase, run_id, user_id)
 
     # Delete the PDF from storage if it exists
     pdf_path = run.get("result_pdf_path")
     if pdf_path:
         try:
-            supabase.delete_result_pdf(pdf_path)
+            await asyncio.to_thread(supabase.delete_result_pdf, pdf_path)
         except SupabaseError:
             pass  # Ignore storage deletion errors
 
     # Delete the optimization run record
-    supabase.delete_optimization_run(run_id)
+    await asyncio.to_thread(supabase.delete_optimization_run, run_id)
     return {"success": True}
 
 
@@ -397,7 +414,7 @@ async def update_optimization_job(
 
     Updates only labels in `job_parsed` — does not re-run optimization.
     """
-    run = get_run_or_404(supabase, run_id, user_id)
+    run = await asyncio.to_thread(get_run_or_404, supabase, run_id, user_id)
 
     if run["status"] in ("pending", "parse_job"):
         raise HTTPException(
@@ -417,6 +434,6 @@ async def update_optimization_job(
             needs_review.remove("company")
 
     job_parsed["needs_review"] = needs_review
-    supabase.update_optimization_run(run_id, {"job_parsed": job_parsed})
+    await _update_run(supabase, run_id, job_parsed=job_parsed)
 
     return _run_to_status(run, job_parsed)

@@ -1,13 +1,14 @@
 output/
 .pytest_cache/
 .playwright-mcp/
+supabase/.temp/
 .understand-anything/
 frontend/node_modules/
 frontend/.next/
+frontend/*.tsbuildinfo
 frontend/.env
 frontend/.env.local
 frontend/.env.production.local
-tests
 .worktrees/
 __pycache__/
 *.pyc
@@ -24,6 +25,9 @@ hr-breaker-498422-5d0e79841364.json
 
 # Output PDFs
 output/
+
+# Resumes / CVs - never commit personal documents to this public repo
+*.pdf
 
 # Local optimizer-comparison job postings
 positions.txt

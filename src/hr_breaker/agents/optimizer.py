@@ -7,6 +7,7 @@ from pydantic_ai import Agent, BinaryContent
 
 from hr_breaker.agents.combined_reviewer import pdf_to_image
 from hr_breaker.config import get_model_settings, get_settings
+from hr_breaker.llm import build_model
 from hr_breaker.filters.data_validator import validate_html
 from hr_breaker.filters.keyword_matcher import check_keywords
 from hr_breaker.models import (
@@ -16,8 +17,9 @@ from hr_breaker.models import (
     ResumeSource,
 )
 from hr_breaker.services.length_estimator import estimate_content_length
-from hr_breaker.services.renderer import HTMLRenderer, RenderError
+from hr_breaker.services.renderer import get_renderer, RenderError
 from hr_breaker.utils import extract_text_from_html
+from hr_breaker.utils.retry import with_model_retry
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +126,7 @@ def get_optimizer_agent(job: JobPosting, source: ResumeSource) -> Agent:
     resume_guide = _load_resume_guide()
     system_prompt = OPTIMIZER_PROMPT.format(resume_guide=resume_guide)
     agent = Agent(
-        f"google-vertex:{settings.optimization_model}",
+        build_model(settings.optimizer_model, env_var="OPTIMIZER_MODEL"),
         output_type=OptimizerResult,
         system_prompt=system_prompt,
         model_settings=get_model_settings(),
@@ -151,7 +153,7 @@ def get_optimizer_agent(job: JobPosting, source: ResumeSource) -> Agent:
 
         # Actually render PDF to check real page count
         try:
-            renderer = HTMLRenderer()
+            renderer = get_renderer()
             render_result = renderer.render(html)
             page_count = render_result.page_count
             fits_one_page = page_count == 1
@@ -196,7 +198,7 @@ def get_optimizer_agent(job: JobPosting, source: ResumeSource) -> Agent:
     def preview_resume(html: str) -> BinaryContent:
         """Render HTML to PDF and return preview image. Use to visually check layout."""
         logger.debug("preview_resume called")
-        renderer = HTMLRenderer()
+        renderer = get_renderer()
         result = renderer.render(html)
         image_bytes, _ = pdf_to_image(result.pdf_bytes)
         return BinaryContent(data=image_bytes, media_type="image/png")
@@ -286,7 +288,7 @@ Output ONLY valid JSON. The html field should contain the raw HTML string.
 """
 
     agent = get_optimizer_agent(job, source)
-    result = await agent.run(prompt)
+    result = await with_model_retry(lambda: agent.run(prompt), label="optimize_resume")
     return OptimizedResume(
         html=result.output.html,
         iteration=context.iteration,

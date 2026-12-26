@@ -1,10 +1,13 @@
 from datetime import date
+from functools import lru_cache
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from hr_breaker.config import get_model_settings, get_settings
+from hr_breaker.llm import build_model
 from hr_breaker.models import FilterResult, OptimizedResume, ResumeSource
+from hr_breaker.utils.retry import with_model_retry
 
 
 class ContentIntegrityResult(BaseModel):
@@ -93,10 +96,11 @@ Return all four fields: no_hallucination_score, hallucination_concerns, ai_proba
 """
 
 
+@lru_cache
 def get_content_integrity_agent() -> Agent:
     settings = get_settings()
     agent = Agent(
-        f"google-vertex:{settings.optimization_model}",
+        build_model(settings.optimization_model, env_var="OPTIMIZATION_MODEL"),
         output_type=ContentIntegrityResult,
         system_prompt=SYSTEM_PROMPT,
         model_settings=get_model_settings(),
@@ -107,6 +111,14 @@ def get_content_integrity_agent() -> Agent:
         return f"Today's date: {date.today().strftime('%B %Y')}"
 
     return agent
+
+
+def _hallucination_passed(score: float) -> bool:
+    return score >= get_settings().filter_hallucination_threshold
+
+
+def _ai_passed(ai_probability: float) -> bool:
+    return ai_probability < get_settings().filter_ai_generated_threshold
 
 
 async def check_content_integrity(
@@ -142,24 +154,25 @@ async def check_content_integrity(
 """
 
     agent = get_content_integrity_agent()
-    result = await agent.run(prompt)
+    result = await with_model_retry(lambda: agent.run(prompt), label="content_integrity")
     r = result.output
 
     # Build hallucination result
+    hall_threshold = get_settings().filter_hallucination_threshold
     hall_issues = []
     hall_suggestions = []
     if r.hallucination_concerns:
         hall_issues.append(f"Concerns: {', '.join(r.hallucination_concerns)}")
-    if r.no_hallucination_score < 0.9:
+    if r.no_hallucination_score < hall_threshold:
         hall_suggestions.append(
-            f"Score {r.no_hallucination_score:.2f} below 0.9 threshold"
+            f"Score {r.no_hallucination_score:.2f} below {hall_threshold} threshold"
         )
 
     hallucination_result = FilterResult(
         filter_name="HallucinationChecker",
-        passed=r.no_hallucination_score >= 0.9,
+        passed=_hallucination_passed(r.no_hallucination_score),
         score=r.no_hallucination_score,
-        threshold=0.9,
+        threshold=hall_threshold,
         issues=hall_issues,
         suggestions=hall_suggestions,
     )
@@ -176,9 +189,9 @@ async def check_content_integrity(
 
     ai_result = FilterResult(
         filter_name="AIGeneratedChecker",
-        passed=r.ai_probability < 0.5,
+        passed=_ai_passed(r.ai_probability),
         score=1.0 - r.ai_probability,
-        threshold=0.5,
+        threshold=get_settings().filter_ai_generated_threshold,
         issues=ai_issues,
         suggestions=ai_suggestions,
     )
