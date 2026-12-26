@@ -40,7 +40,7 @@ def is_transient_error(exc: BaseException) -> bool:
         return True
     # google-genai surfaces transport failures as raw httpx errors that pydantic-ai's
     # GoogleModel does not wrap (it only wraps google.genai.errors.APIError).
-    return isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.TransportError))
+    return isinstance(exc, (TimeoutError, httpx.TransportError))
 
 
 async def with_model_retry(
@@ -66,18 +66,13 @@ async def with_model_retry(
         try:
             async with _get_semaphore():
                 return await asyncio.wait_for(operation(), timeout=timeout)
-        except (TimeoutError, httpx.TimeoutException):
-            if attempt == max_attempts:
+        except Exception as e:
+            if attempt == max_attempts or not is_transient_error(e):
                 raise
-            logger.warning(
-                f"{label}: timed out after {timeout:.0f}s "
-                f"(attempt {attempt}/{max_attempts}); retrying"
-            )
-        except (ModelAPIError, FallbackExceptionGroup, httpx.TransportError) as e:
-            if not is_transient_error(e) or attempt == max_attempts:
-                raise
-            cap = min(base_delay * 2 ** (attempt - 1), max_delay)
-            delay = random.uniform(0, cap)
+            delay = 0.0
+            # A timeout has already waited long enough; back off only on other errors.
+            if not isinstance(e, (TimeoutError, httpx.TimeoutException)):
+                delay = random.uniform(0, min(base_delay * 2 ** (attempt - 1), max_delay))
             logger.warning(
                 f"{label}: transient error {type(e).__name__} "
                 f"(status {getattr(e, 'status_code', None)}) "

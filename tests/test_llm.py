@@ -101,11 +101,8 @@ def test_validate_llm_config_checks_all_three_roles(monkeypatch):
     monkeypatch.setenv("COACH_MODEL", "anthropic:claude-sonnet-5-5")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     get_settings.cache_clear()
-    try:
-        with pytest.raises(ValueError, match="COACH_MODEL"):
-            validate_llm_config()
-    finally:
-        get_settings.cache_clear()
+    with pytest.raises(ValueError, match="COACH_MODEL"):
+        validate_llm_config()
 
 
 def test_agents_use_build_model_not_vertex_strings():
@@ -124,12 +121,9 @@ async def test_api_lifespan_fails_fast_on_bad_llm_config(monkeypatch):
 
     monkeypatch.setenv("OPTIMIZATION_MODEL", "gemini-2.5-flash")  # legacy, unprefixed
     get_settings.cache_clear()
-    try:
-        with pytest.raises(ValueError, match="OPTIMIZATION_MODEL"):
-            async with lifespan(app):
-                pass
-    finally:
-        get_settings.cache_clear()
+    with pytest.raises(ValueError, match="OPTIMIZATION_MODEL"):
+        async with lifespan(app):
+            pass
 
 
 def test_cli_optimize_reports_bad_llm_config(monkeypatch, tmp_path):
@@ -141,10 +135,7 @@ def test_cli_optimize_reports_bad_llm_config(monkeypatch, tmp_path):
     get_settings.cache_clear()
     resume = tmp_path / "r.md"
     resume.write_text("x")
-    try:
-        result = CliRunner().invoke(cli, ["optimize", str(resume), "some job text"])
-    finally:
-        get_settings.cache_clear()
+    result = CliRunner().invoke(cli, ["optimize", str(resume), "some job text"])
     assert result.exit_code != 0
     assert "unsupported provider" in result.output
 
@@ -259,6 +250,11 @@ def test_google_key_used_when_gemini_key_absent(monkeypatch):
 def test_anthropic_and_openai_clients_have_no_sdk_retries():
     assert build_model("anthropic:claude-sonnet-5-5").client.max_retries == 0
     assert build_model("openai:gpt-5").client.max_retries == 0
+
+
+@pytest.mark.parametrize("entry", ["anthropic:claude-sonnet-5-5", "openai:gpt-5"])
+def test_rebuilt_models_share_one_http_client(entry):
+    assert build_model(entry).client._client is build_model(entry).client._client
 
 
 # --- I3: Anthropic max_tokens only on anthropic models ---

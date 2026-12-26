@@ -5,11 +5,12 @@ from collections.abc import Sequence
 
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
-from pydantic_ai.models import Model, infer_model
+from pydantic_ai.models import Model, cached_async_http_client
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -69,42 +70,41 @@ def _fallback_condition(exc: Exception) -> bool:
     return transient
 
 
-def _fallback(models: Sequence[Model | str]) -> FallbackModel:
+def _fallback(models: Sequence[Model]) -> FallbackModel:
     return FallbackModel(*models, fallback_on=_fallback_condition)
 
 
-def _provider_factory(name: str) -> Provider:
-    """Build providers explicitly. Our own retry + fallback own all retrying, so the
-    Anthropic/OpenAI SDK clients get max_retries=0 (their default of 2 would stretch
-    a hung provider to ~3x the timeout and starve the fallback)."""
-    if name == "google-gla":
-        return GoogleProvider(api_key=_provider_key(name))
-    if name == "anthropic":
-        return AnthropicProvider(anthropic_client=AsyncAnthropic(api_key=_provider_key(name), max_retries=0))
-    if name == "openai":
-        return OpenAIProvider(openai_client=AsyncOpenAI(api_key=_provider_key(name), max_retries=0))
-    return infer_provider(name)
-
-
 def _build_one(entry: str) -> Model:
+    """Build one validated entry. Our own retry + fallback own all retrying, so the
+    Anthropic/OpenAI SDK clients get max_retries=0 (their default of 2 would stretch
+    a hung provider to ~3x the timeout and starve the fallback). They share pydantic-ai's
+    per-provider HTTP client, since most agents are rebuilt on every call."""
     provider, _, name = entry.partition(":")
-    if provider == "anthropic":
-        anthropic_provider = _provider_factory(provider)
-        # pydantic-ai gets structured output from Anthropic by forcing a tool call
-        # (tool_choice any/tool), which newer Claude models reject with a 400. Prompted
-        # output (JSON schema in the instructions, parsed from text) works on every model.
-        # A custom profile replaces the provider's, so extend it instead of overriding it.
-        prompted = ModelProfile(default_structured_output_mode="prompted")
-        # Model-level setting (merged with agent-level timeout); only Anthropic needs it.
-        return AnthropicModel(
-            name,
-            provider=anthropic_provider,
-            profile=lambda model_name: (
-                anthropic_provider.model_profile(model_name) or ModelProfile()
-            ).update(prompted),
-            settings={"max_tokens": get_settings().anthropic_max_tokens},
-        )
-    return infer_model(entry, provider_factory=_provider_factory)
+    api_key = _provider_key(provider)
+    if provider == "google-gla":
+        return GoogleModel(name, provider=GoogleProvider(api_key=api_key))
+
+    http_client = cached_async_http_client(provider=provider)
+    if provider == "openai":
+        openai_client = AsyncOpenAI(api_key=api_key, max_retries=0, http_client=http_client)
+        return OpenAIChatModel(name, provider=OpenAIProvider(openai_client=openai_client))
+
+    anthropic_client = AsyncAnthropic(api_key=api_key, max_retries=0, http_client=http_client)
+    anthropic_provider = AnthropicProvider(anthropic_client=anthropic_client)
+    # pydantic-ai gets structured output from Anthropic by forcing a tool call
+    # (tool_choice any/tool), which newer Claude models reject with a 400. Prompted
+    # output (JSON schema in the instructions, parsed from text) works on every model.
+    # A custom profile replaces the provider's, so extend it instead of overriding it.
+    profile = (anthropic_provider.model_profile(name) or ModelProfile()).update(
+        ModelProfile(default_structured_output_mode="prompted")
+    )
+    # Model-level setting (merged with agent-level timeout); only Anthropic needs it.
+    return AnthropicModel(
+        name,
+        provider=anthropic_provider,
+        profile=profile,
+        settings={"max_tokens": get_settings().anthropic_max_tokens},
+    )
 
 
 def build_model(value: str, *, env_var: str = "model") -> Model:

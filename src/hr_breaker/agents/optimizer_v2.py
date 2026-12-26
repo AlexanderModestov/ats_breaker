@@ -60,7 +60,7 @@ STRICT RULES — NEVER VIOLATE:
 
 CONTENT BUDGET:
 - Target: ~500 words, ~4000 characters (rough estimates; page_count is authoritative)
-- Aim for one page; check_content_length confirms fits_one_page (at most 3 checks, so make real trims between calls)
+- Aim for one page; check_content_length confirms fits_one_page (at most {max_length_checks} checks, so make real trims between calls)
 
 8-DIMENSION OPTIMIZATION — apply each dimension in order:
 
@@ -115,7 +115,7 @@ CONTENT BUDGET:
    - Dates: consistent format throughout
 
 TOOLS:
-- check_content_length(html) — confirms fits_one_page; at most 3 checks. Once its budget is used up, return your best version (the pipeline checks length after you return)
+- check_content_length(html) — confirms fits_one_page; at most {max_length_checks} checks. Once its budget is used up, return your best version (the pipeline checks length after you return)
 - check_keywords_tool(html) — use to verify keyword coverage
 - validate_structure(html) — use after major structural changes
 
@@ -152,7 +152,9 @@ def get_optimizer_v2_agent(job: JobPosting, source: ResumeSource) -> Agent:
     """Create optimizer v2 agent with 8-dimension prompt."""
     settings = get_settings()
     resume_guide = _load_resume_guide()
-    system_prompt = OPTIMIZER_V2_PROMPT.format(resume_guide=resume_guide)
+    system_prompt = OPTIMIZER_V2_PROMPT.format(
+        resume_guide=resume_guide, max_length_checks=MAX_LENGTH_CHECKS
+    )
     agent = Agent(
         build_model(settings.optimizer_model, env_var="OPTIMIZER_MODEL"),
         output_type=OptimizerV2Result,

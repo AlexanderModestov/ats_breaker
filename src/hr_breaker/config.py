@@ -41,7 +41,7 @@ class Settings(BaseModel):
     """Application settings."""
 
     optimization_model: str = "google-gla:gemini-2.5-flash"
-    optimizer_model: str = "google-gla:gemini-2.5-flash"  # optimizer agents; falls back to optimization_model
+    optimizer_model: str  # optimizer agents; get_settings() falls back to optimization_model
     name_extractor_model: str = "google-gla:gemini-2.5-flash-lite"
     coach_model: str = "google-gla:gemini-2.5-pro"
     cache_dir: Path = Path(".cache/resumes")

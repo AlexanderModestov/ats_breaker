@@ -54,15 +54,15 @@ VERSION_CONFIG: dict[str, dict[str, str]] = {
 _ORIGINAL_OPTIMIZATION_MODEL = os.getenv("OPTIMIZATION_MODEL", "google-gla:gemini-2.5-flash")
 
 
-def _bootstrap_llm() -> str | None:
-    """Return the configured optimization chain if its provider keys are set, else None."""
+def _bootstrap_llm() -> str:
+    """Return the configured optimization chain; skip the test if its provider keys are not set."""
     from hr_breaker.llm import parse_chain, validate_chain
 
     chain = os.getenv("OPTIMIZATION_MODEL") or get_settings().optimization_model
     try:
         validate_chain(parse_chain(chain, env_var="OPTIMIZATION_MODEL"), env_var="OPTIMIZATION_MODEL")
     except ValueError:
-        return None
+        pytest.skip("LLM not configured: set the API key(s) for OPTIMIZATION_MODEL (e.g. GEMINI_API_KEY)")
     return chain
 
 
@@ -379,8 +379,6 @@ async def test_optimizer_v1_v2_comparison(capsys, monkeypatch):
     if not POSITIONS_PATH.exists():
         pytest.skip(f"positions file not found: {POSITIONS_PATH}")
     llm = _bootstrap_llm()
-    if not llm:
-        pytest.skip("LLM not configured: set the API key(s) for OPTIMIZATION_MODEL (e.g. GEMINI_API_KEY)")
     print(f"LLM chain: {llm}", flush=True)
 
     resume_text = extract_text_from_pdf(RESUME_PATH)

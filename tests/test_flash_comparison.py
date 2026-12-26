@@ -43,8 +43,6 @@ async def test_flash_v1_v2_vs_baseline(capsys, monkeypatch):
     if not POSITIONS_PATH.exists():
         pytest.skip(f"positions file not found: {POSITIONS_PATH}")
     llm = _bootstrap_llm()
-    if not llm:
-        pytest.skip("LLM not configured: set the API key(s) for OPTIMIZATION_MODEL (e.g. GEMINI_API_KEY)")
     print(f"LLM chain: {llm}", flush=True)
 
     resume_text = extract_text_from_pdf(RESUME_PATH)
